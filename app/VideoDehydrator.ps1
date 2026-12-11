@@ -447,13 +447,14 @@ $script:PendingPath = Join-Path $script:AppDir 'pending.json'
 $script:SkipPath = Join-Path $script:AppDir 'skipped.json'
 $script:SkipRows = @()
 $script:FaultPath = Join-Path $script:AppDir 'faults.json'
+$script:FailureLogPath = Join-Path $script:AppDir 'failure-log.json'
 $script:FaultRows = @()
 $script:ConvertLogPath = Join-Path $script:AppDir 'convert-log.tsv'
 $script:ConversionLogPath = Join-Path $script:AppDir 'conversion-log.md'
 $script:UpdateRepo = 'video-dehydrator'
 $script:UpdateAsset = 'video_dehydrator.exe'
 $script:UpdateProduct = 'Video Dehydrator'
-$script:UpdateFallback = '1.1.3.2'
+$script:UpdateFallback = '1.1.4'
 $script:UpdateOffer = $null
 $script:UpdatePrompt = ''
 $script:UpdateClosing = $false
@@ -743,6 +744,11 @@ $script:EtaTenBit = $false
 $script:EtaPixels = 0
 $script:InTick = $false
 $script:Awake = $false
+$script:ContinuousRun = $false
+$script:ContinuousResumeFiles = New-Object string[] 0
+$script:ContinuousResumeDirs = New-Object string[] 0
+$script:WaitDeadline = [datetime]::MinValue
+$script:FailureLogNoted = $false
 $script:LastAwake = [datetime]::MinValue
 $script:Folder = ''
 $script:BulkCheck = $false
@@ -1093,14 +1099,22 @@ function Apply-MainTheme {
         else { $script:StatusLabel.ForeColor = $script:ColorMuted }
     }
     Set-EntryColors $script:FolderBox
-    foreach ($box in @($script:FolderPick, $script:OverPick, $script:JobBox, $script:CpuUseBox, $script:FindBox)) {
+    foreach ($box in @($script:FolderPick, $script:OverPick, $script:JobBox, $script:CpuUseBox, $script:FindBox, $script:IntervalBox)) {
         Set-EntryColors $box
+    }
+    if ($script:FolderList) {
+        $script:FolderList.BackColor = $script:ColorCard
+        $script:FolderList.ForeColor = $script:ColorInk
+    }
+    if ($script:IntervalLabel) {
+        $script:IntervalLabel.ForeColor = $script:ColorInk
+        $script:IntervalLabel.BackColor = $script:ColorCard
     }
     if ($script:Files) {
         $script:Files.BackColor = $script:ColorCard
         $script:Files.ForeColor = $script:ColorInk
     }
-    foreach ($chk in @($script:SubfoldersCheck, $script:AutoCheck, $script:RecycleCheck, $script:ReencodeCheck, $script:DetailedCheck, $script:ShutdownCheck)) {
+    foreach ($chk in @($script:SubfoldersCheck, $script:AutoCheck, $script:RecycleCheck, $script:ReencodeCheck, $script:DetailedCheck, $script:ShutdownCheck, $script:ContinuousCheck)) {
         if (-not $chk) { continue }
         $chk.ForeColor = $script:ColorInk
         $chk.BackColor = $script:ColorCard
@@ -1167,10 +1181,10 @@ function Apply-MainTheme {
         $script:Log.ForeColor = $script:ColorLogText
     }
     if ($script:Form) { Update-ButtonTree $script:Form }
-    foreach ($chk in @($script:SubfoldersCheck, $script:AutoCheck, $script:RecycleCheck, $script:ReencodeCheck, $script:DetailedCheck, $script:ShutdownCheck, $script:DynamicCheck, $script:DarkModeCheck)) {
+    foreach ($chk in @($script:SubfoldersCheck, $script:AutoCheck, $script:RecycleCheck, $script:ReencodeCheck, $script:DetailedCheck, $script:ShutdownCheck, $script:ContinuousCheck, $script:DynamicCheck, $script:DarkModeCheck)) {
         if ($chk) { $chk.Invalidate() }
     }
-    foreach ($box in @($script:FolderPick, $script:OverPick, $script:JobBox, $script:CpuUseBox, $script:FindBox)) {
+    foreach ($box in @($script:FolderPick, $script:OverPick, $script:JobBox, $script:CpuUseBox, $script:FindBox, $script:IntervalBox, $script:FolderList)) {
         if ($box) { $box.Invalidate() }
     }
     if ($script:BudgetBoxes) {
@@ -1603,6 +1617,9 @@ function Load-Settings {
         CpuTarget = 100
         FindLimit = 0
         DarkMode = $false
+        Continuous = $false
+        ContinuousFolders = ''
+        ContinuousInterval = '24h'
     }
     if (-not (Test-Path -LiteralPath $script:SettingsPath)) { return $defaults }
     try {
@@ -1659,6 +1676,12 @@ function Load-Settings {
             }
         }
         if ($null -ne $json.darkMode) { $defaults.DarkMode = [bool]$json.darkMode }
+        if ($null -ne $json.continuous) { $defaults.Continuous = [bool]$json.continuous }
+        if ($null -ne $json.continuousFolders) { $defaults.ContinuousFolders = [string]$json.continuousFolders }
+        if ($json.continuousInterval) {
+            $interval = [string]$json.continuousInterval
+            if (@('6h', '12h', '24h', '7d', '30d') -contains $interval) { $defaults.ContinuousInterval = $interval }
+        }
         if ($null -ne $json.logExtra) {
             $rawLog = [string]$json.logExtra
             if ($rawLog -match '^-?\d+$') {
@@ -1726,6 +1749,9 @@ function Save-Settings {
         cpuTarget = (Get-CpuTarget)
         findLimit = (Get-FindLimit)
         darkMode = [bool]$script:DarkMode
+        continuous = $(if ($script:ContinuousCheck) { [bool]$script:ContinuousCheck.Checked } else { $false })
+        continuousFolders = (Get-ContinuousFoldersText)
+        continuousInterval = (Get-IntervalKey)
     }
     $json = $obj | ConvertTo-Json
     $utf8 = New-Object System.Text.UTF8Encoding $true
@@ -2846,8 +2872,12 @@ function Update-Buttons {
         $selected = $script:Files.SelectedItems[0].Tag
         if ([string]$selected.Status -eq 'Ready to delete' -and $selected.Kept -and $selected.New) { $compareOk = $true }
     }
+    $continuous = ($script:ContinuousCheck -and $script:ContinuousCheck.Checked)
     if ($script:ScanButton) { $script:ScanButton.Enabled = ((-not $busy) -and $script:ToolsOk -and $folderOk) }
-    if ($script:ConvertButton) { $script:ConvertButton.Enabled = ((-not $busy) -and $script:ToolsOk -and $convertible.Count -gt 0) }
+    if ($script:ConvertButton) {
+        if ($continuous) { $script:ConvertButton.Enabled = ((-not $busy) -and $script:ToolsOk) }
+        else { $script:ConvertButton.Enabled = ((-not $busy) -and $script:ToolsOk -and $convertible.Count -gt 0) }
+    }
     if ($script:ForceButton) { $script:ForceButton.Enabled = ((-not $busy) -and $script:ToolsOk) }
     if ($script:CancelButton) { $script:CancelButton.Enabled = $busy }
     $pausing = ($script:Work -eq 'encode')
@@ -2873,13 +2903,24 @@ function Update-Buttons {
     if ($script:OverBandCounts -and $script:OverBandCounts.ContainsKey($overId)) { $overCount = [int]$script:OverBandCounts[$overId] }
     if ($script:OverPick) { $script:OverPick.Enabled = -not $busy }
     if ($script:SelectOverButton) { $script:SelectOverButton.Enabled = ((-not $busy) -and $overCount -gt 0) }
-    foreach ($chk in @($script:SubfoldersCheck, $script:AutoCheck, $script:RecycleCheck, $script:ReencodeCheck, $script:DetailedCheck, $script:ShutdownCheck)) {
+    foreach ($chk in @($script:SubfoldersCheck, $script:AutoCheck, $script:RecycleCheck, $script:ReencodeCheck, $script:DetailedCheck, $script:ContinuousCheck)) {
         if ($chk) { $chk.Enabled = -not $busy }
     }
+    if ($script:ShutdownCheck) { $script:ShutdownCheck.Enabled = ((-not $busy) -and -not $continuous) }
+    if ($script:IntervalBox) { $script:IntervalBox.Enabled = -not $busy }
+    if ($script:AddFolderButton) { $script:AddFolderButton.Enabled = -not $busy }
+    if ($script:RemoveFolderButton) { $script:RemoveFolderButton.Enabled = -not $busy }
+    if ($script:FolderList) { $script:FolderList.Enabled = -not $busy }
     if ($script:JobBox) { $script:JobBox.Enabled = ((-not $busy) -and -not (Test-DynamicJobs)) }
     if ($script:DynamicCheck) { $script:DynamicCheck.Enabled = -not $busy }
     if ($script:CpuUseBox) { $script:CpuUseBox.Enabled = ((-not $busy) -and (Test-DynamicJobs)) }
-    if ($script:FindBox) { $script:FindBox.Enabled = -not $busy }
+    if ($script:FindBox) { $script:FindBox.Enabled = ((-not $busy) -and -not $continuous) }
+    if ($script:ClearIssuesButton) {
+        $issueCount = 0
+        $issuePaths = Get-IssuePaths
+        if ($issuePaths) { $issueCount = $issuePaths.Count }
+        $script:ClearIssuesButton.Enabled = ($issueCount -gt 0)
+    }
     foreach ($box in @($script:BudgetBoxes)) {
         if ($box) { $box.Enabled = -not $busy }
     }
@@ -3269,7 +3310,7 @@ function Release-EncodeHold {
 }
 
 function Complete-ScanRuntime {
-    param([string]$Label = 'Scan')
+    param([string]$Label = 'Scan', [switch]$KeepAwake)
     if ($script:ScanPower) {
         try { $script:ScanPower.EndInvoke($script:ScanHandle) | Out-Null } catch {
             Write-Activity ("$Label stopped early. " + $_.Exception.Message) 'warn'
@@ -3283,9 +3324,121 @@ function Complete-ScanRuntime {
     }
     $script:Work = 'idle'
     $script:Cancel = $false
-    Disable-KeepAwake
+    if (-not $KeepAwake) { Disable-KeepAwake }
     Set-Progress 0
     Update-Buttons
+}
+
+function Get-IssuePaths {
+    $list = New-Object System.Collections.Generic.List[string]
+    foreach ($row in @($script:FaultRows)) {
+        $source = [string](Get-FaultField $row 'source')
+        if ($source) { [void]$list.Add($source) }
+    }
+    return ,$list.ToArray()
+}
+
+function Join-ScanLines {
+    param($Items)
+    $list = New-Object System.Collections.Generic.List[string]
+    foreach ($item in @($Items)) {
+        $text = [string]$item
+        if ($text) { [void]$list.Add($text) }
+    }
+    return ($list -join "`n")
+}
+
+function Get-MessageStrings($Message, [string]$Name) {
+    if (-not $Message) { return ,(New-Object string[] 0) }
+    $prop = $Message.PSObject.Properties[$Name]
+    if (-not $prop -or $null -eq $prop.Value) { return ,(New-Object string[] 0) }
+    return Copy-ScanStrings $prop.Value
+}
+
+function Get-IntervalKey {
+    $keys = @('6h', '12h', '24h', '7d', '30d')
+    $index = 2
+    if ($script:IntervalBox -and $script:IntervalBox.SelectedIndex -ge 0) { $index = [int]$script:IntervalBox.SelectedIndex }
+    if ($index -lt 0 -or $index -ge $keys.Count) { return '24h' }
+    return [string]$keys[$index]
+}
+
+function Get-ContinuousFolderList {
+    $list = New-Object System.Collections.Generic.List[string]
+    if ($script:FolderList) {
+        foreach ($item in @($script:FolderList.Items)) {
+            $text = ([string]$item).Trim()
+            if ($text -and -not $list.Contains($text)) { [void]$list.Add($text) }
+        }
+    }
+    return ,$list.ToArray()
+}
+
+function Get-ContinuousFoldersText {
+    return (Join-ScanLines (Get-ContinuousFolderList))
+}
+
+function Get-ExistingContinuousFolders {
+    $list = New-Object System.Collections.Generic.List[string]
+    foreach ($path in @(Get-ContinuousFolderList)) {
+        if ($path -and (Test-Path -LiteralPath $path -PathType Container)) { [void]$list.Add($path) }
+    }
+    return ,$list.ToArray()
+}
+
+function Test-ContinuousResume {
+    $files = $script:ContinuousResumeFiles
+    $dirs = $script:ContinuousResumeDirs
+    $fileCount = 0
+    $dirCount = 0
+    if ($files) { $fileCount = @($files).Count }
+    if ($dirs) { $dirCount = @($dirs).Count }
+    return (($fileCount + $dirCount) -gt 0)
+}
+
+function Stop-Continuous {
+    $script:ContinuousRun = $false
+    $script:ContinuousResumeFiles = New-Object string[] 0
+    $script:ContinuousResumeDirs = New-Object string[] 0
+    $script:WaitDeadline = [datetime]::MinValue
+    if ($script:Work -eq 'wait') { $script:Work = 'idle' }
+    Disable-KeepAwake
+    Update-Buttons
+}
+
+function Start-ScanJob {
+    param([string]$RootsText, [string]$FilesText, [string]$DirsText, [int]$Limit)
+    $script:Cancel = $false
+    $script:ScanCancel = @{ Stop = $false }
+    $script:ScanQueue = New-Object 'System.Collections.Concurrent.ConcurrentQueue[string]'
+    $script:ScanSummary = $null
+    $script:Work = 'scan'
+    Update-Buttons
+    Enable-KeepAwake
+    Set-Status 'Listing videos...' 'busy'
+    Set-Progress 0
+    $blockedText = Join-ScanLines (Get-IssuePaths)
+    $rs = [runspacefactory]::CreateRunspace()
+    $rs.Open()
+    $ps = [powershell]::Create()
+    $ps.Runspace = $rs
+    $script:ScanRunspace = $rs
+    $script:ScanPower = $ps
+    $null = $ps.AddScript({
+        param($EnginePath, $Recurse, $Ffprobe, $Queue, $Cancel, $Budgets, $SkipJson, $Limit, $RootsText, $FilesText, $DirsText, $BlockedText)
+        . $EnginePath
+        Set-BudgetPicks $Budgets
+        $roots = @()
+        $files = @()
+        $dirs = @()
+        $blocked = @()
+        if ($RootsText) { $roots = @($RootsText -split "`n" | Where-Object { $_ }) }
+        if ($FilesText) { $files = @($FilesText -split "`n" | Where-Object { $_ }) }
+        if ($DirsText) { $dirs = @($DirsText -split "`n" | Where-Object { $_ }) }
+        if ($BlockedText) { $blocked = @($BlockedText -split "`n" | Where-Object { $_ }) }
+        Invoke-ScanFolder -Roots $roots -ResumeFiles $files -ResumeDirs $dirs -Blocked $blocked -Recurse ([bool]$Recurse) -Ffprobe $Ffprobe -Queue $Queue -Cancel $Cancel -Skips @(Convert-SkipRows $SkipJson) -Limit ([int]$Limit)
+    }).AddArgument($script:EnginePath).AddArgument([bool]$script:SubfoldersCheck.Checked).AddArgument($script:Ffprobe).AddArgument($script:ScanQueue).AddArgument($script:ScanCancel).AddArgument((Get-SelectedBudgetPack)).AddArgument((Format-SkipJson $script:SkipRows)).AddArgument([int]$Limit).AddArgument([string]$RootsText).AddArgument([string]$FilesText).AddArgument([string]$DirsText).AddArgument([string]$blockedText)
+    $script:ScanHandle = $ps.BeginInvoke()
 }
 
 function Start-Scan {
@@ -3297,29 +3450,140 @@ function Start-Scan {
         return
     }
     Save-Settings
-    $script:Cancel = $false
-    $script:ScanCancel = @{ Stop = $false }
-    $script:ScanQueue = New-Object 'System.Collections.Concurrent.ConcurrentQueue[string]'
     Clear-ScanRows
-    $script:Work = 'scan'
-    Update-Buttons
-    Enable-KeepAwake
-    Set-Status 'Listing videos...' 'busy'
-    Set-Progress 0
     Write-Activity ("Scanning " + $folder) 'text'
-    $rs = [runspacefactory]::CreateRunspace()
-    $rs.Open()
-    $ps = [powershell]::Create()
-    $ps.Runspace = $rs
-    $script:ScanRunspace = $rs
-    $script:ScanPower = $ps
-    $null = $ps.AddScript({
-        param($EnginePath, $Root, $Recurse, $Ffprobe, $Queue, $Cancel, $Budgets, $SkipJson, $Limit)
-        . $EnginePath
-        Set-BudgetPicks $Budgets
-        Invoke-ScanFolder -Root $Root -Recurse $Recurse -Ffprobe $Ffprobe -Queue $Queue -Cancel $Cancel -Skips @(Convert-SkipRows $SkipJson) -Limit $Limit
-    }).AddArgument($script:EnginePath).AddArgument($folder).AddArgument([bool]$script:SubfoldersCheck.Checked).AddArgument($script:Ffprobe).AddArgument($script:ScanQueue).AddArgument($script:ScanCancel).AddArgument((Get-SelectedBudgetPack)).AddArgument((Format-SkipJson $script:SkipRows)).AddArgument((Get-FindLimit))
-    $script:ScanHandle = $ps.BeginInvoke()
+    Start-ScanJob -RootsText $folder -FilesText '' -DirsText '' -Limit (Get-FindLimit)
+}
+
+function Start-ContinuousScan {
+    if (-not $script:ContinuousRun) { return }
+    if ($script:Work -ne 'idle') { return }
+    Clear-ScanRows
+    $roots = ''
+    if (-not (Test-ContinuousResume)) { $roots = Join-ScanLines (Get-ExistingContinuousFolders) }
+    Start-ScanJob -RootsText $roots -FilesText (Join-ScanLines $script:ContinuousResumeFiles) -DirsText (Join-ScanLines $script:ContinuousResumeDirs) -Limit 50
+}
+
+function Update-WaitStatus {
+    if ($script:Work -ne 'wait' -or -not $script:ContinuousRun) { return }
+    $left = [int]($script:WaitDeadline - (Get-Date)).TotalSeconds
+    if ($left -le 0) {
+        $script:ContinuousResumeFiles = New-Object string[] 0
+        $script:ContinuousResumeDirs = New-Object string[] 0
+        $script:Work = 'idle'
+        Write-Activity 'Starting the next continuous scan.' 'text'
+        Start-ContinuousScan
+        return
+    }
+    $text = 'Next scan in ' + (Format-WaitRemaining $left) + '.'
+    if ($script:StatusLabel -and $script:StatusLabel.Text -ne $text) { Set-Status $text 'busy' }
+}
+
+function Start-ContinuousWait {
+    $seconds = Get-ContinuousIntervalSeconds (Get-IntervalKey)
+    $script:WaitDeadline = (Get-Date).AddSeconds($seconds)
+    $script:Work = 'wait'
+    Enable-KeepAwake
+    $label = 'Every 24 hours'
+    if ($script:IntervalBox -and $script:IntervalBox.SelectedItem) { $label = [string]$script:IntervalBox.SelectedItem }
+    $lowered = $label.Substring(0, 1).ToLowerInvariant() + $label.Substring(1)
+    Write-Activity "Nothing left to convert. The next scan is $lowered." 'text'
+    Update-WaitStatus
+    Update-Buttons
+}
+
+function Write-ContinuousNotes($Summary) {
+    if (-not $Summary) { return }
+    $issues = 0
+    if ($Summary.PSObject.Properties.Name -contains 'Issues') { $issues = [int]$Summary.Issues }
+    if ($issues -eq 1) { Write-Activity '1 file stayed off the list because it is marked as an issue.' 'text' }
+    elseif ($issues -gt 1) { Write-Activity "$issues files stayed off the list because they are marked as issues." 'text' }
+}
+
+function Complete-ContinuousScan {
+    $summary = $script:ScanSummary
+    Complete-ScanRuntime -KeepAwake
+    Update-BloatFolders
+    if ($summary -and [bool]$summary.Cancelled) {
+        Stop-Continuous
+        Set-Status 'Scan stopped' 'idle'
+        Write-Activity 'Scan stopped.' 'text'
+        return
+    }
+    $script:ContinuousResumeFiles = Get-MessageStrings $summary 'ResumeFiles'
+    $script:ContinuousResumeDirs = Get-MessageStrings $summary 'ResumeDirs'
+    Write-ContinuousNotes $summary
+    $chosen = @(Get-CheckedItems @('Bloated', 'Can shrink', 'Failed', 'Skipped'))
+    if ($chosen.Count -gt 0) {
+        $word = if ($chosen.Count -eq 1) { 'file' } else { 'files' }
+        if (Test-ContinuousResume) { Write-Activity "Found $($chosen.Count) $word. Converting them, then looking for more." 'text' }
+        else { Write-Activity "Found $($chosen.Count) $word. Converting them." 'text' }
+        Begin-ConvertBatch $chosen $false
+        if ($script:Work -eq 'idle' -and $script:ContinuousRun) { Stop-Continuous }
+        return
+    }
+    if (Test-ContinuousResume) {
+        Write-Activity 'No checked files in this batch. Looking further.' 'text'
+        Start-ContinuousScan
+        return
+    }
+    Start-ContinuousWait
+}
+
+function Start-Continuous {
+    if ($script:Work -ne 'idle') { return }
+    $folders = Get-ContinuousFolderList
+    if ($folders.Count -lt 1) {
+        [Windows.Forms.MessageBox]::Show($script:Form, 'Add a folder, then click Optimize.', 'Video Dehydrator', 'OK', 'Information') | Out-Null
+        return
+    }
+    $existing = Get-ExistingContinuousFolders
+    if ($existing.Count -lt 1) {
+        [Windows.Forms.MessageBox]::Show($script:Form, 'Choose a folder that is on this computer.', 'Video Dehydrator', 'OK', 'Information') | Out-Null
+        return
+    }
+    $script:ContinuousRun = $true
+    $script:ContinuousResumeFiles = New-Object string[] 0
+    $script:ContinuousResumeDirs = New-Object string[] 0
+    $label = 'Every 24 hours'
+    if ($script:IntervalBox -and $script:IntervalBox.SelectedItem) { $label = [string]$script:IntervalBox.SelectedItem }
+    $lowered = $label.Substring(0, 1).ToLowerInvariant() + $label.Substring(1)
+    $word = if ($existing.Count -eq 1) { 'folder' } else { 'folders' }
+    Write-Activity "Continuous is on. Each pass takes 50 files from $($existing.Count) $word, then keeps looking. When nothing is left, the next scan is $lowered." 'text'
+    $missing = New-Object System.Collections.Generic.List[string]
+    foreach ($path in @(Get-ContinuousFolderList)) {
+        $found = $false
+        foreach ($have in @(Get-ExistingContinuousFolders)) { if ($have -eq $path) { $found = $true } }
+        if (-not $found) { [void]$missing.Add($path) }
+    }
+    if ($missing.Count -gt 0) { Write-Activity ('Skipping folders that are not there: ' + ($missing -join '; ')) 'text' }
+    Start-ContinuousScan
+}
+
+function Add-ContinuousFolder {
+    if ($script:Work -ne 'idle') { return }
+    $dialog = New-Object Windows.Forms.FolderBrowserDialog
+    $dialog.Description = 'Add folder'
+    $seed = ''
+    if ($script:FolderList -and $script:FolderList.SelectedItem) { $seed = [string]$script:FolderList.SelectedItem }
+    elseif ($script:FolderBox) { $seed = ([string]$script:FolderBox.Text).Trim() }
+    if ($seed -and (Test-Path -LiteralPath $seed -PathType Container)) { $dialog.SelectedPath = $seed }
+    if ($dialog.ShowDialog($script:Form) -ne [Windows.Forms.DialogResult]::OK) { return }
+    $path = ([string]$dialog.SelectedPath).Trim()
+    if (-not $path) { return }
+    $have = Get-ContinuousFolderList
+    foreach ($item in @($have)) { if ($item -eq $path) { return } }
+    [void]$script:FolderList.Items.Add($path)
+    Save-Settings
+    Update-Buttons
+}
+
+function Remove-ContinuousFolders {
+    if ($script:Work -ne 'idle' -or -not $script:FolderList) { return }
+    $indexes = @($script:FolderList.SelectedIndices)
+    for ($i = $indexes.Count - 1; $i -ge 0; $i--) { $script:FolderList.Items.RemoveAt([int]$indexes[$i]) }
+    Save-Settings
+    Update-Buttons
 }
 
 function Read-ScanQueue {
@@ -3377,6 +3641,10 @@ function Read-ScanQueue {
 }
 
 function Finish-Scan {
+    if ($script:ContinuousRun) {
+        Complete-ContinuousScan
+        return
+    }
     $summary = $script:ScanSummary
     Complete-ScanRuntime
     Update-BloatFolders
@@ -3427,6 +3695,10 @@ function Finish-Scan {
     if ($dv -gt 0) { $extra += "$dv Dolby Vision left alone" }
     if ($nodur -gt 0) { $extra += "$nodur could not be measured" }
     if ($errors -gt 0) { $extra += "$errors could not be read" }
+    $issues = 0
+    if ($summary -and $summary.PSObject.Properties.Name -contains 'Issues') { $issues = [int]$summary.Issues }
+    if ($issues -eq 1) { $extra += '1 file stayed off the list because it is marked as an issue' }
+    elseif ($issues -gt 1) { $extra += "$issues files stayed off the list because they are marked as issues" }
     if ($ignored -eq 1) { $extra += '1 file left off the list because an earlier convert was not smaller. A smaller budget lists it again. Clear skips forgets that mark' }
     elseif ($ignored -gt 1) { $extra += "$ignored files left off the list because an earlier convert was not smaller. A smaller budget lists them again. Clear skips forgets those marks" }
     if ($extra.Count -gt 0) { Write-Activity ($extra -join '. ') 'dim' }
@@ -4286,7 +4558,8 @@ function Finish-Batch {
     Clear-EtaLine
     $script:Cancel = $false
     $script:StopAfterFile = $false
-    Disable-KeepAwake
+    $continueContinuous = $script:ContinuousRun -and $How -eq 'done'
+    if (-not $continueContinuous) { Disable-KeepAwake }
     Set-Progress 0
     $saved = Format-ByteSize $script:SavedBytes
     if ($How -eq 'stopped') {
@@ -4306,6 +4579,19 @@ function Finish-Batch {
     }
     Show-PendingRecycleProblems
     Update-BloatFolders
+    if ($continueContinuous) {
+        if ($script:HoldShutdownForRecycle) {
+            Stop-Continuous
+            Write-Activity 'The manual steps are open, so Continuous stopped. The computer stays on.' 'text'
+            return
+        }
+        if (Test-ContinuousResume) {
+            Write-Activity 'Looking for the next files.' 'text'
+            Start-ContinuousScan
+        }
+        else { Start-ContinuousWait }
+        return
+    }
     if ($How -eq 'stopped' -or $How -eq 'after') {
         if ($script:ShutdownCheck -and $script:ShutdownCheck.Checked) {
             Write-Activity 'Convert was stopped, so the computer will stay on.' 'text'
@@ -4549,12 +4835,16 @@ function Begin-ConvertBatch {
         if ((Show-AutoWarn) -ne 'on') {
             Set-AutoOff
             Save-Settings
+            if ($script:ContinuousRun) { Stop-Continuous }
             return
         }
         Save-Settings
     }
     if ($script:AutoCheck.Checked) {
-        if (-not (Show-AutoAsk)) { return }
+        if (-not (Show-AutoAsk)) {
+            if ($script:ContinuousRun) { Stop-Continuous }
+            return
+        }
     }
     Stop-Playback
     Save-Settings
@@ -4606,6 +4896,10 @@ function Begin-ConvertBatch {
 
 function Start-Convert {
     if ($script:Work -ne 'idle') { return }
+    if ($script:ContinuousCheck -and $script:ContinuousCheck.Checked) {
+        Start-Continuous
+        return
+    }
     $items = @(Get-CheckedItems @('Bloated', 'Can shrink', 'Failed', 'Skipped'))
     if ($items.Count -eq 0) { return }
     Begin-ConvertBatch $items $false
@@ -4913,6 +5207,13 @@ function Start-Force {
 
 function Request-Cancel {
     if ($script:Work -eq 'idle') { return }
+    if ($script:Work -eq 'wait') {
+        Stop-Continuous
+        Set-Status 'Continuous stopped' 'idle'
+        Write-Activity 'Continuous stopped. The computer stays on.' 'text'
+        return
+    }
+    $script:ContinuousRun = $false
     $script:Cancel = $true
     $script:StopAfterFile = $false
     Set-Status 'Stopping...' 'busy'
@@ -5351,7 +5652,8 @@ function Invoke-UiTick {
     $script:InTick = $true
     try {
         Refresh-KeepAwake
-        if ($script:Work -eq 'scan') {
+        if ($script:Work -eq 'wait') { Update-WaitStatus }
+        elseif ($script:Work -eq 'scan') {
             Read-ScanQueue
             if ($script:ScanHandle -and $script:ScanHandle.IsCompleted) {
                 Read-ScanQueue
@@ -5645,7 +5947,58 @@ function Add-SourceFault($Record) {
     Update-FaultButton
     $name = [string](Get-FaultField $Record 'name')
     if (-not $name) { $name = 'file' }
-    Write-Activity "Faulty source file: $name. The red button can open a GitHub report." 'err'
+    Add-FailureLog $Record
+    Write-Activity "Faulty source file: $name. It stays off later scans until Clear issues." 'err'
+    if (-not $script:FailureLogNoted) {
+        $script:FailureLogNoted = $true
+        Write-Activity ("The failure log is " + $script:FailureLogPath + '.') 'text'
+    }
+}
+
+function Add-FailureLog($Record) {
+    if ($null -eq $Record -or -not [string](Get-FaultField $Record 'source')) { return }
+    $rows = @()
+    if (Test-Path -LiteralPath $script:FailureLogPath) {
+        try {
+            $raw = [IO.File]::ReadAllText($script:FailureLogPath)
+            if (-not [string]::IsNullOrWhiteSpace($raw)) { $rows = @($raw | ConvertFrom-Json) }
+        }
+        catch { $rows = @() }
+    }
+    $trimmed = Trim-FailureLog -Rows $rows -Record $Record -Limit 200
+    $parts = New-Object System.Collections.Generic.List[string]
+    foreach ($row in @($trimmed)) {
+        if ($null -eq $row) { continue }
+        [void]$parts.Add(($row | ConvertTo-Json -Depth 8 -Compress))
+    }
+    $json = '[' + ($parts -join ',') + ']'
+    $utf8 = New-Object System.Text.UTF8Encoding $true
+    [IO.File]::WriteAllText($script:FailureLogPath, $json, $utf8)
+}
+
+function Clear-IssueMarks {
+    $count = 0
+    $paths = Get-IssuePaths
+    if ($paths) { $count = $paths.Count }
+    $script:FaultRows = @()
+    Write-FaultFile
+    Update-FaultButton
+    Update-Buttons
+    if ($count -gt 0) {
+        $word = if ($count -eq 1) { 'file' } else { 'files' }
+        Write-Activity "Cleared $count issue $word. The next scan can list them. The failure log stays in app\failure-log.json." 'text'
+    }
+}
+
+function Clear-Issues {
+    $count = 0
+    $paths = Get-IssuePaths
+    if ($paths) { $count = $paths.Count }
+    if ($count -lt 1) { return }
+    $word = if ($count -eq 1) { 'file' } else { 'files' }
+    $answer = [Windows.Forms.MessageBox]::Show($script:Form, "Forget $count failed $word so the next scan can list them?`r`n`r`nThe failure log stays in app\failure-log.json.", 'Video Dehydrator', 'OKCancel', 'Question')
+    if ($answer -ne [Windows.Forms.DialogResult]::OK) { return }
+    Clear-IssueMarks
 }
 
 function Add-LaneFault {
@@ -5713,7 +6066,7 @@ function Show-FaultReport {
     $label.ForeColor = $script:ColorInk
     $label.BackColor = $script:ColorCard
     $label.SetBounds(16, 12, 608, 88)
-    $label.Text = "$($records.Count) $word failed the encode or the end check. The original stayed in place.`r`n`r`nOpen GitHub report fills in a new issue with the path, the probe, the failure, the encode command, and the HandBrake notes. You submit it on the GitHub page. This program does not send it. The same report is copied, in case the page cuts it off."
+    $label.Text = "$($records.Count) $word failed the encode or the end check. The original stayed in place.`r`n`r`nOpen GitHub report fills in a new issue with the path, the probe, the failure, the encode command, and the HandBrake notes. You submit it on the GitHub page. This program does not send it. The same report is copied, in case the page cuts it off. These files stay off later scans until you click Clear issues. The failure log stays in app\failure-log.json."
     $listing = New-Object Windows.Forms.TextBox
     $listing.Multiline = $true
     $listing.ReadOnly = $true
@@ -5769,16 +6122,14 @@ function Show-FaultReport {
     Open-HttpLink $issue.Url
     $answer = [Windows.Forms.MessageBox]::Show(
         $script:Form,
-        "The GitHub page is open and the report is on the clipboard.`r`n`r`nTurn the alert off after you submit the issue?",
+        "The GitHub page is open and the report is on the clipboard.`r`n`r`nTurn the alert off after you submit the issue? Those files can be scanned again. The failure log stays.",
         'Faulty source file',
         [Windows.Forms.MessageBoxButtons]::YesNo,
         [Windows.Forms.MessageBoxIcon]::Question,
         [Windows.Forms.MessageBoxDefaultButton]::Button2
     )
     if ($answer -ne [Windows.Forms.DialogResult]::Yes) { return }
-    $script:FaultRows = @()
-    Write-FaultFile
-    Update-FaultButton
+    Clear-IssueMarks
     Write-Activity 'Fault report opened. The alert is off.' 'text'
 }
 
@@ -6283,10 +6634,24 @@ function Layout-Options {
     if ($null -eq $card -or $card.ClientSize.Width -lt 20) { return }
     $script:OptionsTitle.SetBounds(16, 8, 200, 22)
     $y = 36
-    foreach ($chk in @($script:SubfoldersCheck, $script:AutoCheck, $script:RecycleCheck, $script:ReencodeCheck, $script:DetailedCheck, $script:ShutdownCheck)) {
+    foreach ($chk in @($script:SubfoldersCheck, $script:AutoCheck, $script:RecycleCheck, $script:ReencodeCheck, $script:DetailedCheck, $script:ShutdownCheck, $script:ContinuousCheck)) {
         if (-not $chk) { continue }
         $chk.Location = New-Object Drawing.Point(16, $y)
         $y += 28
+    }
+    $showContinuous = ($script:ContinuousCheck -and $script:ContinuousCheck.Checked)
+    foreach ($ctl in @($script:IntervalLabel, $script:IntervalBox, $script:FolderList, $script:AddFolderButton, $script:RemoveFolderButton)) {
+        if ($ctl) { $ctl.Visible = [bool]$showContinuous }
+    }
+    if ($showContinuous) {
+        if ($script:IntervalLabel) { $script:IntervalLabel.Location = New-Object Drawing.Point(38, ($y + 4)) }
+        if ($script:IntervalBox) { $script:IntervalBox.SetBounds(110, $y, 180, 28) }
+        $y += 32
+        if ($script:FolderList) { $script:FolderList.SetBounds(38, $y, 280, 72) }
+        $y += 76
+        if ($script:AddFolderButton) { $script:AddFolderButton.Location = New-Object Drawing.Point(38, $y) }
+        if ($script:RemoveFolderButton) { $script:RemoveFolderButton.Location = New-Object Drawing.Point(154, $y) }
+        $y += 36
     }
     if (-not $script:BudgetTitle) { return }
     $split = 360
@@ -6312,6 +6677,9 @@ function Layout-Options {
     }
     if ($script:ClearSkipsButton) {
         $script:ClearSkipsButton.Location = New-Object Drawing.Point(16, $y)
+    }
+    if ($script:ClearIssuesButton) {
+        $script:ClearIssuesButton.Location = New-Object Drawing.Point(144, $y)
     }
     Update-OptionsScroll
 }
@@ -6603,7 +6971,7 @@ function Get-HelpSections {
         },
         @{
             Title = 'Converting'
-            Body = "Convert shrinks every checked file whose status is Bloated, Can shrink, or Failed. Parallel jobs chooses how many files encode together, from 1 to 6. Each file uses about 8 cores. One is right for most computers. Two needs about 16 cores, three about 24, four about 32, five about 40, and six about 48. On fewer cores the files share the processor and the batch does not finish sooner. Dynamic encode batch jobs sizes each file from its picture instead of Parallel jobs. A small picture uses 3 threads, 720p uses 4, and 1080p or larger uses 8. CPU use chooses 25%, 50%, 75%, 95%, or 100% of the processor. 100% still leaves one or two cores free so the computer can keep running. A large file waits until its threads are free. Files behind it wait with it. Log opens the conversion record, a Markdown file grouped by the day and time each file finished. Find can stop the scan after 5, 10, 25, 50, or 100 files that can be reduced. All keeps scanning the whole folder. Updating the program keeps that file. Each running file has its own bar and name. Drag the bar above the encode bars to make that list taller or shorter. A scrollbar shows the rest. Double-click that bar to put the list back. The bar is that file. Above the bars, 4/100 means this batch has started file 4 of 100. The count moves when the next file starts. Under the bar, this file is how long that encode still has. The first pass shows only that pass until a finished file has shown how long the second pass takes. Estimated time remaining is the rest of the batch. It stays on estimating until this run has a speed to measure, and 10-bit files are timed apart from 8-bit files. The time line keeps a rolling average and changes about every 30 seconds, and when a file starts. Stop after current file leaves Estimated time remaining on the file that is still running. Cancel stops the file that is running. Stop after current file lets that file finish, then leaves the rest of the batch for later. Continue keeps the batch going. Files that already finished stay finished. Manual converts a chosen file or folder even when it is not over the budget. Test savings reads those files and estimates the savings, then asks you to proceed or cancel. Convert now skips that estimate. Include subfolders when the path is a folder. Dolby Vision is still left alone, and a result that is not smaller is still thrown away.`r`n`r`nThe new file is written inside .vd-originals first, then checked: it has to be smaller, the same length, the same picture size, with the same audio when that audio can be copied, and at least as many subtitles, and the start and end have to play. When the check passes, the original moves into .vd-originals and the new .mkv takes its place. When the check fails, the original stays where it was. When the new file is not smaller, the row is marked Skipped and the activity box says why. The picture rate plus the audio can be larger than a file that was already small. That file is left unchecked and remembered. Later scans leave it off the list. A smaller budget lists it again. Clear skips forgets those marks so the same budget can be tried again.`r`n`r`nThe folder needs free space for the new file while the original is still there. Show detailed activity lists each encode step. The activity box does not add a line for each percent. A moving mark on the last line shows that the file is still being worked on. With that box off, the activity box lists when a file starts and when it finishes. The bar along the bottom still shows the percent.`r`n`r`nShutdown computer upon completion turns the computer off after the convert finishes. A one-minute countdown gives you a chance to cancel. If you stop the convert, the computer stays on. A scan does not turn the computer off."
+            Body = "Convert shrinks every checked file whose status is Bloated, Can shrink, or Failed. Parallel jobs chooses how many files encode together, from 1 to 6. Each file uses about 8 cores. One is right for most computers. Two needs about 16 cores, three about 24, four about 32, five about 40, and six about 48. On fewer cores the files share the processor and the batch does not finish sooner. Dynamic encode batch jobs sizes each file from its picture instead of Parallel jobs. A small picture uses 3 threads, 720p uses 4, and 1080p or larger uses 8. CPU use chooses 25%, 50%, 75%, 95%, or 100% of the processor. 100% still leaves one or two cores free so the computer can keep running. A large file waits until its threads are free. Files behind it wait with it. Log opens the conversion record, a Markdown file grouped by the day and time each file finished. Find can stop the scan after 5, 10, 25, 50, or 100 files that can be reduced. All keeps scanning the whole folder. Updating the program keeps that file. Each running file has its own bar and name. Drag the bar above the encode bars to make that list taller or shorter. A scrollbar shows the rest. Double-click that bar to put the list back. The bar is that file. Above the bars, 4/100 means this batch has started file 4 of 100. The count moves when the next file starts. Under the bar, this file is how long that encode still has. The first pass shows only that pass until a finished file has shown how long the second pass takes. Estimated time remaining is the rest of the batch. It stays on estimating until this run has a speed to measure, and 10-bit files are timed apart from 8-bit files. The time line keeps a rolling average and changes about every 30 seconds, and when a file starts. Stop after current file leaves Estimated time remaining on the file that is still running. Cancel stops the file that is running. Stop after current file lets that file finish, then leaves the rest of the batch for later. Continue keeps the batch going. Files that already finished stay finished. Manual converts a chosen file or folder even when it is not over the budget. Test savings reads those files and estimates the savings, then asks you to proceed or cancel. Convert now skips that estimate. Include subfolders when the path is a folder. Dolby Vision is still left alone, and a result that is not smaller is still thrown away.`r`n`r`nThe new file is written inside .vd-originals first, then checked: it has to be smaller, the same length, the same picture size, with the same audio when that audio can be copied, and at least as many subtitles, and the start and end have to play. When the check passes, the original moves into .vd-originals and the new .mkv takes its place. When the check fails, the original stays where it was. When the new file is not smaller, the row is marked Skipped and the activity box says why. The picture rate plus the audio can be larger than a file that was already small. That file is left unchecked and remembered. Later scans leave it off the list. A smaller budget lists it again. Clear skips forgets those marks so the same budget can be tried again.`r`n`r`nThe folder needs free space for the new file while the original is still there. Show detailed activity lists each encode step. The activity box does not add a line for each percent. A moving mark on the last line shows that the file is still being worked on. With that box off, the activity box lists when a file starts and when it finishes. The bar along the bottom still shows the percent.`r`n`r`nShutdown computer upon completion turns the computer off after the convert finishes. A one-minute countdown gives you a chance to cancel. If you stop the convert, the computer stays on. A scan does not turn the computer off.`r`n`r`nContinuous sits under Shutdown computer upon completion. Check it to show the folder list and the wait. Add the folders to scan. Include subfolders applies to each one. The folder box at the top is still the one Scan uses. Optimize then takes 50 files, converts them, and keeps walking from where it stopped. It starts over at the first folder only when that walk finishes, or when the wait ends. When a full pass finds nothing left to convert, it waits 6 hours, 12 hours, 24 hours, 7 days, or 30 days, then scans again. Once a week is 7 days. Once a month is 30 days. The computer stays awake while Continuous is running, including during the wait. Shutdown stays off. Cancel stops the loop. Closing the window stops it. Opening the program again remembers the folders and the wait, and does not start by itself. Each batch replaces the list. Files still held in .vd-originals stay."
         },
         @{
             Title = 'Checking the picture'
@@ -6662,7 +7030,7 @@ Keep an SSH path in single quotes. A name with an apostrophe needs the quotes cl
         },
         @{
             Title = 'Updates'
-            Body = "The bottom right corner shows this copy's version.`r`n`r`nThe program checks for updates when it opens. Check for updates looks again. When a newer version is found, a window tells you once. Closing that window keeps it from opening again until a later version is published. The status line keeps saying that version is available. Update downloads it and opens the setup program. The setup replaces the installed copy and keeps your settings. The setup asks whether to create a Start menu shortcut and whether to create a desktop shortcut.`r`n`r`nFinish or cancel the current job before you update. The program closes while the setup runs, then you can open it again.`r`n`r`nDonate opens a tip page. The program stays free. A tip of `$5` or more can include a feature suggestion on that page. Report a bug opens a GitHub page with this version and the Windows version filled in. Include latest activity is a choice on that step. Leave it unchecked and nothing else is added. The latest lines from the activity box can include folder paths. This program does not send the report. You submit it on the GitHub page.`r`n`r`nFaulty source file stays off until a file fails the encode or the end check. It then turns red. A file that is only not smaller does not turn it on. Click it to open a GitHub issue with the file path, the probe, the failure, the encode command, and the HandBrake notes. You submit that issue on the GitHub page. The alert stays on until you say you submitted it."
+            Body = "The bottom right corner shows this copy's version.`r`n`r`nThe program checks for updates when it opens. Check for updates looks again. When a newer version is found, a window tells you once. Closing that window keeps it from opening again until a later version is published. The status line keeps saying that version is available. Update downloads it and opens the setup program. The setup replaces the installed copy and keeps your settings. The setup asks whether to create a Start menu shortcut and whether to create a desktop shortcut.`r`n`r`nFinish or cancel the current job before you update. The program closes while the setup runs, then you can open it again.`r`n`r`nDonate opens a tip page. The program stays free. A tip of `$5` or more can include a feature suggestion on that page. Report a bug opens a GitHub page with this version and the Windows version filled in. Include latest activity is a choice on that step. Leave it unchecked and nothing else is added. The latest lines from the activity box can include folder paths. This program does not send the report. You submit it on the GitHub page.`r`n`r`nFaulty source file stays off until a file fails the encode or the end check. It then turns red. A file that is only not smaller does not turn it on. Click it to open a GitHub issue with the file path, the probe, the failure, the encode command, and the HandBrake notes. You submit that issue on the GitHub page. The alert stays on until you say you submitted it. A failed file stays off later scans until you click Clear issues. The reason, the probe, and the HandBrake notes are kept in app\failure-log.json. Clear issues lets those files be scanned again. The log stays."
         },
         @{
             Title = 'What is in this folder'
@@ -7450,6 +7818,43 @@ $script:RecycleCheck.Checked = [bool]$settings.PurgeRecycle
 $script:ReencodeCheck.Checked = [bool]$settings.ReencodeAudio
 $script:DetailedCheck.Checked = [bool]$settings.Detailed
 $script:ShutdownCheck.Checked = [bool]$settings.Shutdown
+$script:ContinuousCheck = New-Check 'Continuous'
+$script:ContinuousCheck.Checked = [bool]$settings.Continuous
+$script:IntervalLabel = New-Object Windows.Forms.Label
+$script:IntervalLabel.Text = 'Rescan'
+$script:IntervalLabel.Font = $script:FontUi
+$script:IntervalLabel.ForeColor = $script:ColorInk
+$script:IntervalLabel.BackColor = $script:ColorCard
+$script:IntervalLabel.AutoSize = $true
+$script:IntervalLabel.Visible = [bool]$settings.Continuous
+$script:IntervalBox = New-Object Windows.Forms.ComboBox
+$script:IntervalBox.DropDownStyle = [Windows.Forms.ComboBoxStyle]::DropDownList
+$script:IntervalBox.FlatStyle = [Windows.Forms.FlatStyle]::Flat
+$script:IntervalBox.Font = $script:FontUi
+$script:IntervalBox.Visible = [bool]$settings.Continuous
+foreach ($label in @('Every 6 hours', 'Every 12 hours', 'Every 24 hours', 'Once a week', 'Once a month')) {
+    [void]$script:IntervalBox.Items.Add($label)
+}
+$intervalKeys = @('6h', '12h', '24h', '7d', '30d')
+$intervalIndex = [array]::IndexOf($intervalKeys, [string]$settings.ContinuousInterval)
+if ($intervalIndex -lt 0) { $intervalIndex = 2 }
+$script:IntervalBox.SelectedIndex = $intervalIndex
+$script:IntervalBox.Add_SelectedIndexChanged({ if (-not $script:Loading) { Save-Settings } })
+$script:FolderList = New-Object Windows.Forms.ListBox
+$script:FolderList.Font = $script:FontUi
+$script:FolderList.IntegralHeight = $false
+$script:FolderList.SelectionMode = [Windows.Forms.SelectionMode]::MultiExtended
+$script:FolderList.Visible = [bool]$settings.Continuous
+foreach ($path in @(([string]$settings.ContinuousFolders) -split "`n")) {
+    $text = $path.Trim()
+    if ($text) { [void]$script:FolderList.Items.Add($text) }
+}
+$script:AddFolderButton = New-Button 'Add folder' 'secondary' 108 28
+$script:RemoveFolderButton = New-Button 'Remove' 'secondary' 90 28
+$script:AddFolderButton.Visible = [bool]$settings.Continuous
+$script:RemoveFolderButton.Visible = [bool]$settings.Continuous
+$script:AddFolderButton.Add_Click({ Add-ContinuousFolder })
+$script:RemoveFolderButton.Add_Click({ Remove-ContinuousFolders })
 $script:OptionsCard.Controls.Add($script:OptionsTitle)
 $script:OptionsCard.Controls.Add($script:SubfoldersCheck)
 $script:OptionsCard.Controls.Add($script:AutoCheck)
@@ -7457,11 +7862,29 @@ $script:OptionsCard.Controls.Add($script:RecycleCheck)
 $script:OptionsCard.Controls.Add($script:ReencodeCheck)
 $script:OptionsCard.Controls.Add($script:DetailedCheck)
 $script:OptionsCard.Controls.Add($script:ShutdownCheck)
+$script:OptionsCard.Controls.Add($script:ContinuousCheck)
+$script:OptionsCard.Controls.Add($script:IntervalLabel)
+$script:OptionsCard.Controls.Add($script:IntervalBox)
+$script:OptionsCard.Controls.Add($script:FolderList)
+$script:OptionsCard.Controls.Add($script:AddFolderButton)
+$script:OptionsCard.Controls.Add($script:RemoveFolderButton)
+$script:ContinuousCheck.Add_CheckedChanged({
+    if ($script:ContinuousCheck.Checked -and $script:ShutdownCheck.Checked) { $script:ShutdownCheck.Checked = $false }
+    if ($script:Loading) { return }
+    Layout-Options
+    Update-Buttons
+    Save-Settings
+})
 $script:ClearSkipsButton = New-Button 'Clear skips' 'secondary' 120 28
 $script:ClearSkipsButton.Margin = New-Object Windows.Forms.Padding(0)
 $script:ClearSkipsButton.Enabled = $false
 $script:OptionsCard.Controls.Add($script:ClearSkipsButton)
 $script:ClearSkipsButton.Add_Click({ Clear-RememberedSkips })
+$script:ClearIssuesButton = New-Button 'Clear issues' 'secondary' 120 28
+$script:ClearIssuesButton.Margin = New-Object Windows.Forms.Padding(0)
+$script:ClearIssuesButton.Enabled = $false
+$script:OptionsCard.Controls.Add($script:ClearIssuesButton)
+$script:ClearIssuesButton.Add_Click({ Clear-Issues })
 $script:BudgetTitle = New-Object Windows.Forms.Label
 $script:BudgetTitle.Text = 'Budgets'
 $script:BudgetTitle.Font = $script:FontSection
@@ -7564,7 +7987,7 @@ $findText = if ([int]$script:FindLimit -gt 0) { [string][int]$script:FindLimit }
 $findIndex = $script:FindBox.Items.IndexOf($findText)
 $script:FindBox.SelectedIndex = $(if ($findIndex -ge 0) { $findIndex } else { 0 })
 $script:FindBox.Add_SelectedIndexChanged({ if (-not $script:Loading) { Save-Settings } })
-foreach ($box in @($script:FolderPick, $script:OverPick, $script:JobBox, $script:CpuUseBox, $script:FindBox)) {
+foreach ($box in @($script:FolderPick, $script:OverPick, $script:JobBox, $script:CpuUseBox, $script:FindBox, $script:IntervalBox)) {
     Install-ComboDraw $box
 }
 foreach ($box in @($script:BudgetBoxes)) {
@@ -7774,6 +8197,12 @@ Set-Tip $script:RecycleCheck 'Remove the matching #recycle copy after a delete. 
 Set-Tip $script:ReencodeCheck 'Turn audio that cannot be copied, such as Windows Media Audio, into AAC.'
 Set-Tip $script:DetailedCheck 'List each encode step. The percent stays on the bar.'
 Set-Tip $script:ShutdownCheck 'Turn the computer off after Convert finishes. You get one minute to cancel.'
+Set-Tip $script:ContinuousCheck 'Keep scanning the folders below. Optimize takes 50 files, converts them, then keeps looking. When nothing is left, it waits and scans again. The computer stays on. Closing the window stops it.'
+Set-Tip $script:IntervalBox 'How long to wait after a full pass finds nothing left to convert. Once a week is 7 days. Once a month is 30 days.'
+Set-Tip $script:FolderList 'Folders Continuous scans, from top to bottom. Include subfolders applies to each one. Scan still uses the folder box at the top.'
+Set-Tip $script:AddFolderButton 'Add a folder to the continuous list.'
+Set-Tip $script:RemoveFolderButton 'Remove the selected folders from the continuous list.'
+Set-Tip $script:ClearIssuesButton 'Let failed files be scanned again. The failure log stays in app\failure-log.json.'
 Set-Tip $script:DarkModeCheck 'Dark window. The lines between the list, options, and activity are light in this mode and dark in the bright window.'
 Set-Tip $script:ClearSkipsButton 'Forget files skipped because the new copy was larger. Scan again to list them.'
 Set-Tip $script:BudgetTitle 'Size line for each picture. Recommended is the starting choice.'
@@ -7834,6 +8263,10 @@ if (-not (Restore-ColumnOrder @($settings.ColumnOrder))) {
 }
 Install-ColumnDrag
 $script:Loading = $false
+if ($script:ContinuousCheck.Checked -and $script:ShutdownCheck.Checked) {
+    $script:ShutdownCheck.Checked = $false
+    Save-Settings
+}
 Sync-RecyclePurge
 
 $script:Form.Add_KeyDown({
@@ -7844,6 +8277,7 @@ $script:Form.Add_KeyDown({
 })
 $script:Form.Add_FormClosing({
     if ($script:SmokeTest) { return }
+    $script:ContinuousRun = $false
     if (-not $script:UpdateClosing -and $script:Work -ne 'idle') {
         $answer = [Windows.Forms.MessageBox]::Show($script:Form, 'Work is still running. Stop it and close?', 'Video Dehydrator', 'YesNo', 'Question')
         if ($answer -ne [Windows.Forms.DialogResult]::Yes) {
@@ -8807,7 +9241,7 @@ function Invoke-SmokeTest {
     Assert-True ($script:CheckUpdateButton.Text -eq 'Check for updates') 'Check for updates was missing'
     Assert-True (-not $script:UpdateButton.Enabled) 'Update started enabled'
     Assert-True ($script:CheckUpdateButton.Parent -eq $script:Header) 'Check for updates is not in the header'
-    Assert-True ((Get-AppVersion) -eq '1.1.3.2') 'Version file was not 1.1.3.2'
+    Assert-True ((Get-AppVersion) -eq '1.1.4') 'Version file was not 1.1.4'
     Assert-True ($null -ne $script:Form.Icon) 'The window has no icon'
     $shortcut = (New-Object -ComObject WScript.Shell).CreateShortcut((Join-Path $script:Root 'Video Dehydrator.lnk'))
     Assert-True ($shortcut.IconLocation -match 'vd-icon\.ico') 'The shortcut icon was not vd-icon.ico'
@@ -8818,7 +9252,7 @@ function Invoke-SmokeTest {
     Assert-True ($script:Tips.GetToolTip($script:ReportBugButton) -match 'GitHub bug report') 'Report a bug tooltip'
     $bugUrl = Get-BugReportUrl
     Assert-True ($bugUrl.StartsWith('https://github.com/philipvern-dot/video-dehydrator/issues/new?template=bug_report.yml&')) 'Bug report link was not the GitHub form'
-    Assert-True ($bugUrl -match 'version=1\.1\.3\.2') 'Bug report link was missing the version'
+    Assert-True ($bugUrl -match 'version=1\.1\.4') 'Bug report link was missing the version'
     Assert-True ($bugUrl -match 'windows=Windows%20(10|11)%20\(build%20\d+\)') 'Bug report link was missing the Windows version'
     Assert-True ($script:HelpBox.Text -match 'Report a bug opens a GitHub page') 'The guide was missing Report a bug'
     Assert-True ($script:HelpBox.Text -match 'Include latest activity is a choice') 'The guide was missing the activity choice'
@@ -9278,6 +9712,12 @@ function Invoke-SmokeTest {
     Assert-True ($script:ClearSkipsButton.Right -lt $script:BudgetTitle.Left) 'Clear skips overlaps the budgets'
     Assert-True (-not $script:ShutdownCheck.Checked) 'Shutdown started checked'
     Assert-True ($script:ShutdownCheck.Text -eq 'Shutdown computer upon completion') 'Shutdown label'
+    Assert-True ($null -ne $script:ContinuousCheck) 'Continuous is missing'
+    Assert-True ($script:ContinuousCheck.Text -eq 'Continuous') 'Continuous label'
+    Assert-True (-not $script:ContinuousCheck.Checked) 'Continuous started checked'
+    Assert-True ($script:ContinuousCheck.Top -gt $script:ShutdownCheck.Bottom) 'Continuous is not under Shutdown'
+    Assert-True ($script:IntervalBox.Items.Count -eq 5) 'The rescan list is missing a wait'
+    Assert-True ($script:HelpBox.Text -match 'Continuous sits under Shutdown') 'The guide was missing Continuous'
     Assert-True ($script:RecycleCheck.Text -eq 'Clear the drive recycle copy') 'Recycle checkbox label'
     Assert-True ($script:Tips.GetToolTip($script:RecycleCheck) -match '#recycle') 'Recycle checkbox tooltip'
     Assert-True ($script:Tips.GetToolTip($script:RecycleCheck) -match 'Mute') 'Recycle checkbox tooltip skipped Mute'

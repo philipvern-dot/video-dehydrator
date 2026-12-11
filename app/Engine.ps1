@@ -3184,6 +3184,55 @@ function Send-ScanMessage {
     $Queue.Enqueue([string]$json)
 }
 
+function Get-IssueKey([string]$Path) {
+    if ([string]::IsNullOrWhiteSpace($Path)) { return '' }
+    try { return [IO.Path]::GetFullPath($Path).TrimEnd('\') }
+    catch { return $Path.Trim() }
+}
+
+function Get-ContinuousIntervalSeconds([string]$Key) {
+    switch ($Key) {
+        '6h' { return 6 * 3600 }
+        '12h' { return 12 * 3600 }
+        '24h' { return 24 * 3600 }
+        '7d' { return 7 * 24 * 3600 }
+        '30d' { return 30 * 24 * 3600 }
+        default { return 24 * 3600 }
+    }
+}
+
+function Format-WaitRemaining([int]$Seconds) {
+    $left = $Seconds
+    if ($left -lt 0) { $left = 0 }
+    $days = [int][math]::Floor($left / 86400)
+    $rem = $left % 86400
+    $hours = [int][math]::Floor($rem / 3600)
+    $minutes = [int][math]::Floor(($rem % 3600) / 60)
+    if ($left -gt 0 -and $days -eq 0 -and $hours -eq 0 -and $minutes -eq 0) { $minutes = 1 }
+    $parts = New-Object System.Collections.Generic.List[string]
+    if ($days -gt 0) { [void]$parts.Add(('{0}d' -f $days)) }
+    if ($hours -gt 0) { [void]$parts.Add(('{0}h' -f $hours)) }
+    if ($minutes -gt 0 -or $parts.Count -eq 0) { [void]$parts.Add(('{0}m' -f $minutes)) }
+    return ($parts -join ' ')
+}
+
+function Copy-ScanStrings {
+    param($Items)
+    $list = New-Object System.Collections.Generic.List[string]
+    foreach ($item in @($Items)) {
+        $text = [string]$item
+        if ($text) { [void]$list.Add($text) }
+    }
+    return ,$list.ToArray()
+}
+
+function Get-ScanTail {
+    param($Items, [int]$Start)
+    $all = @($Items)
+    if ($Start -ge $all.Count) { return ,@() }
+    return ,(Copy-ScanStrings $all[$Start..($all.Count - 1)])
+}
+
 function Add-ScanDirectory {
     param(
         [string]$Directory,
@@ -3206,50 +3255,19 @@ function Add-ScanDirectory {
         if ($State.Samples.Count -lt 8) { [void]$State.Samples.Add($_.Exception.Message) }
         return
     }
-    foreach ($file in $files) {
-        if ($Cancel.Stop) { $State.Cancelled = $true; return }
-        if (-not (Test-VideoFileName $file)) { continue }
-        $State.Seen++
-        $name = [IO.Path]::GetFileName($file)
-        Send-ScanMessage $Queue @{ Kind = 'progress'; Seen = $State.Seen; Hits = $State.Hits; Shrink = $State.Shrink; Name = $name }
-        try {
-            $probe = Get-MediaProbe -Ffprobe $Ffprobe -File $file
-            $decision = Get-BloatDecision -Probe $probe
-            if ($decision.Decision -eq 'bloated' -or $decision.Decision -eq 'shrink') {
-                if (Test-RememberedSkip -Rows $State.Skips -Path $file -SizeBytes ([int64]$probe.SizeBytes) -TargetKbps ([int]$decision.TargetKbps)) {
-                    $State.Ignored++
-                    continue
-                }
-                if ($decision.Decision -eq 'shrink') { $State.Shrink++ } else { $State.Hits++ }
-                if (Test-ScanLimitReached $State) { $State.Limited = $true }
-                Send-ScanMessage $Queue @{
-                    Kind          = 'hit'
-                    Decision      = $decision.Decision
-                    Path          = $file
-                    Codec         = $probe.VideoCodec
-                    Width         = $probe.Width
-                    Height        = $probe.Height
-                    DurationSec   = $probe.DurationSec
-                    SizeBytes     = $probe.SizeBytes
-                    GiBph         = $decision.GiBph
-                    BudgetGiBph   = $decision.BudgetGiBph
-                    TargetKbps    = $decision.TargetKbps
-                    EstimateBytes = $decision.EstimateBytes
-                    EstimateRough = [bool]$decision.EstimateRough
-                    VideoBitrate  = $probe.VideoBitrate
-                    Reason        = $decision.Reason
-                    TenBit        = ([string](Get-EncoderName -Probe $probe) -eq 'x265_10bit')
-                }
-                if ($State.Limited) { return }
+    $fileList = @($files)
+    for ($i = 0; $i -lt $fileList.Count; $i++) {
+        $file = [string]$fileList[$i]
+        Invoke-ScanOneFile -File $file -Ffprobe $Ffprobe -Queue $Queue -Cancel $Cancel -State $State
+        if ($State.Cancelled) { return }
+        if ($State.Limited) {
+            $laterDirs = @()
+            if ($Recurse) {
+                try { $laterDirs = @([IO.Directory]::EnumerateDirectories($Directory)) } catch { $laterDirs = @() }
             }
-            elseif ($decision.Decision -eq 'dv') { $State.Dv++ }
-            elseif ($decision.Decision -eq 'nodur' -or $decision.Decision -eq 'nopicture') { $State.NoDur++ }
-            elseif ($decision.Decision -eq 'within') { $State.Within++ }
-            else { $State.Lean++ }
-        }
-        catch {
-            $State.Errors++
-            if ($State.Samples.Count -lt 8) { [void]$State.Samples.Add("$name`: $($_.Exception.Message)") }
+            $State.ResumeFiles = Get-ScanTail $fileList ($i + 1)
+            $State.ResumeDirs = Copy-ScanStrings $laterDirs
+            return
         }
     }
     if (-not $Recurse) { return }
@@ -3262,11 +3280,82 @@ function Add-ScanDirectory {
         if ($State.Samples.Count -lt 8) { [void]$State.Samples.Add($_.Exception.Message) }
         return
     }
-    foreach ($sub in $dirs) {
+    $dirList = @($dirs)
+    for ($d = 0; $d -lt $dirList.Count; $d++) {
         if ($Cancel.Stop) { $State.Cancelled = $true; return }
-        if ($State.Limited) { return }
-        Add-ScanDirectory -Directory $sub -Recurse $true -Ffprobe $Ffprobe -Queue $Queue -Cancel $Cancel -State $State
-        if ($State.Limited) { return }
+        Add-ScanDirectory -Directory ([string]$dirList[$d]) -Recurse $true -Ffprobe $Ffprobe -Queue $Queue -Cancel $Cancel -State $State
+        if ($State.Cancelled) { return }
+        if ($State.Limited) {
+            $later = Get-ScanTail $dirList ($d + 1)
+            $kept = Copy-ScanStrings $State.ResumeDirs
+            $State.ResumeDirs = Copy-ScanStrings (@($kept) + @($later))
+            return
+        }
+    }
+}
+
+function Invoke-ScanOneFile {
+    param(
+        [string]$File,
+        [string]$Ffprobe,
+        $Queue,
+        $Cancel,
+        $State
+    )
+    if ($Cancel.Stop) { $State.Cancelled = $true; return }
+    if (-not (Test-VideoFileName $File)) { return }
+    $key = Get-IssueKey $File
+    if ($State.Blocked -and $key -and $State.Blocked.ContainsKey($key)) {
+        $State.Issues++
+        return
+    }
+    $State.Seen++
+    $name = [IO.Path]::GetFileName($File)
+    Send-ScanMessage $Queue @{ Kind = 'progress'; Seen = $State.Seen; Hits = $State.Hits; Shrink = $State.Shrink; Name = $name }
+    try {
+        if ($script:ScanProbeOverride -and $script:ScanDecisionOverride) {
+            $probe = & $script:ScanProbeOverride $File
+            $decision = & $script:ScanDecisionOverride $probe
+        }
+        else {
+            $probe = Get-MediaProbe -Ffprobe $Ffprobe -File $File
+            $decision = Get-BloatDecision -Probe $probe
+        }
+        if ($decision.Decision -eq 'bloated' -or $decision.Decision -eq 'shrink') {
+            if (Test-RememberedSkip -Rows $State.Skips -Path $File -SizeBytes ([int64]$probe.SizeBytes) -TargetKbps ([int]$decision.TargetKbps)) {
+                $State.Ignored++
+                return
+            }
+            if ($decision.Decision -eq 'shrink') { $State.Shrink++ } else { $State.Hits++ }
+            if (Test-ScanLimitReached $State) { $State.Limited = $true }
+            Send-ScanMessage $Queue @{
+                Kind          = 'hit'
+                Decision      = $decision.Decision
+                Path          = $File
+                Codec         = $probe.VideoCodec
+                Width         = $probe.Width
+                Height        = $probe.Height
+                DurationSec   = $probe.DurationSec
+                SizeBytes     = $probe.SizeBytes
+                GiBph         = $decision.GiBph
+                BudgetGiBph   = $decision.BudgetGiBph
+                TargetKbps    = $decision.TargetKbps
+                EstimateBytes = $decision.EstimateBytes
+                EstimateRough = [bool]$decision.EstimateRough
+                VideoBitrate  = $probe.VideoBitrate
+                Reason        = $decision.Reason
+                TenBit        = ([string](Get-EncoderName -Probe $probe) -eq 'x265_10bit')
+            }
+            return
+        }
+        elseif ($decision.Decision -eq 'dv') { $State.Dv++ }
+        elseif ($decision.Decision -eq 'nodur' -or $decision.Decision -eq 'nopicture') { $State.NoDur++ }
+        elseif ($decision.Decision -eq 'within') { $State.Within++ }
+        else { $State.Lean++ }
+    }
+    catch {
+        $State.Errors++
+        if ($State.Samples.Count -lt 8) { [void]$State.Samples.Add("$name`: $($_.Exception.Message)") }
     }
 }
 
@@ -3283,7 +3372,11 @@ function Test-ScanLimitReached($State) {
 
 function Invoke-ScanFolder {
     param(
-        [Parameter(Mandatory)][string]$Root,
+        [string]$Root,
+        [string[]]$Roots,
+        [string[]]$ResumeFiles,
+        [string[]]$ResumeDirs,
+        [string[]]$Blocked,
         [bool]$Recurse,
         [Parameter(Mandatory)][string]$Ffprobe,
         $Queue,
@@ -3292,21 +3385,30 @@ function Invoke-ScanFolder {
         [int]$Limit = 0
     )
     $samples = New-Object System.Collections.Generic.List[string]
+    $blockedMap = New-Object 'System.Collections.Generic.Dictionary[string,bool]' ([StringComparer]::OrdinalIgnoreCase)
+    foreach ($path in @($Blocked)) {
+        $key = Get-IssueKey $path
+        if ($key -and -not $blockedMap.ContainsKey($key)) { $blockedMap[$key] = $true }
+    }
     $state = @{
-        Seen      = 0
-        Hits      = 0
-        Shrink    = 0
-        Lean      = 0
-        Dv        = 0
-        NoDur     = 0
-        Within    = 0
-        Errors    = 0
-        Ignored   = 0
-        Samples   = $samples
-        Cancelled = $false
-        Limited   = $false
-        Limit     = $Limit
-        Skips     = @()
+        Seen        = 0
+        Hits        = 0
+        Shrink      = 0
+        Lean        = 0
+        Dv          = 0
+        NoDur       = 0
+        Within      = 0
+        Errors      = 0
+        Ignored     = 0
+        Issues      = 0
+        Samples     = $samples
+        Cancelled   = $false
+        Limited     = $false
+        Limit       = $Limit
+        Skips       = @()
+        Blocked     = $blockedMap
+        ResumeFiles = @()
+        ResumeDirs  = @()
     }
     if ($null -ne $Skips) {
         $skipList = New-Object System.Collections.Generic.List[object]
@@ -3316,31 +3418,86 @@ function Invoke-ScanFolder {
         $state.Skips = $skipList.ToArray()
     }
     try {
-        if (-not (Test-Path -LiteralPath $Root -PathType Container)) {
-            throw "That folder was not found: $Root"
+        $pendingFiles = Copy-ScanStrings $ResumeFiles
+        $pendingDirs = Copy-ScanStrings $ResumeDirs
+        $fresh = @()
+        if ($Roots) { $fresh = Copy-ScanStrings $Roots }
+        elseif ($Root) { $fresh = Copy-ScanStrings @($Root) }
+        $resuming = ($pendingFiles.Count -gt 0 -or $pendingDirs.Count -gt 0)
+        if ($resuming) {
+            $fileList = @($pendingFiles)
+            for ($i = 0; $i -lt $fileList.Count; $i++) {
+                Invoke-ScanOneFile -File ([string]$fileList[$i]) -Ffprobe $Ffprobe -Queue $Queue -Cancel $Cancel -State $state
+                if ($state.Cancelled) { break }
+                if ($state.Limited) {
+                    $state.ResumeFiles = Get-ScanTail $fileList ($i + 1)
+                    $state.ResumeDirs = Copy-ScanStrings $pendingDirs
+                    break
+                }
+            }
+            if (-not $state.Limited -and -not $state.Cancelled) {
+                $dirList = @($pendingDirs)
+                for ($d = 0; $d -lt $dirList.Count; $d++) {
+                    Add-ScanDirectory -Directory ([string]$dirList[$d]) -Recurse $Recurse -Ffprobe $Ffprobe -Queue $Queue -Cancel $Cancel -State $state
+                    if ($state.Cancelled) { break }
+                    if ($state.Limited) {
+                        $later = Get-ScanTail $dirList ($d + 1)
+                        $kept = Copy-ScanStrings $state.ResumeDirs
+                        $state.ResumeDirs = Copy-ScanStrings (@($kept) + @($later))
+                        break
+                    }
+                }
+            }
         }
-        Add-ScanDirectory -Directory $Root -Recurse $Recurse -Ffprobe $Ffprobe -Queue $Queue -Cancel $Cancel -State $state
+        else {
+            $rootList = @($fresh)
+            for ($r = 0; $r -lt $rootList.Count; $r++) {
+                $one = [string]$rootList[$r]
+                if (-not (Test-Path -LiteralPath $one -PathType Container)) {
+                    $state.Errors++
+                    if ($state.Samples.Count -lt 8) { [void]$state.Samples.Add("That folder was not found: $one") }
+                    continue
+                }
+                Add-ScanDirectory -Directory $one -Recurse $Recurse -Ffprobe $Ffprobe -Queue $Queue -Cancel $Cancel -State $state
+                if ($state.Cancelled) { break }
+                if ($state.Limited) {
+                    $later = Get-ScanTail $rootList ($r + 1)
+                    $kept = Copy-ScanStrings $state.ResumeDirs
+                    $state.ResumeDirs = Copy-ScanStrings (@($kept) + @($later))
+                    break
+                }
+            }
+        }
     }
     catch {
         $state.Errors++
         if ($state.Samples.Count -lt 8) { [void]$state.Samples.Add($_.Exception.Message) }
     }
     finally {
+        $resumeFiles = @()
+        $resumeDirs = @()
+        if ($state.Limited -and -not $state.Cancelled) {
+            $resumeFiles = Copy-ScanStrings $state.ResumeFiles
+            $resumeDirs = Copy-ScanStrings $state.ResumeDirs
+        }
         Send-ScanMessage $Queue @{
-            Kind      = 'done'
-            Seen      = $state.Seen
-            Hits      = $state.Hits
-            Shrink    = $state.Shrink
-            Lean      = $state.Lean
-            Dv        = $state.Dv
-            NoDur     = $state.NoDur
-            Within    = $state.Within
-            Errors    = $state.Errors
-            Ignored   = $state.Ignored
-            Samples   = ($state.Samples -join ' | ')
-            Cancelled = [bool]$state.Cancelled
-            Limited   = [bool]$state.Limited
-            Limit     = [int]$state.Limit
+            Kind        = 'done'
+            Seen        = $state.Seen
+            Hits        = $state.Hits
+            Shrink      = $state.Shrink
+            Lean        = $state.Lean
+            Dv          = $state.Dv
+            NoDur       = $state.NoDur
+            Within      = $state.Within
+            Errors      = $state.Errors
+            Ignored     = $state.Ignored
+            Issues      = $state.Issues
+            Samples     = ($state.Samples -join ' | ')
+            Cancelled   = [bool]$state.Cancelled
+            Limited     = [bool]$state.Limited
+            Limit       = [int]$state.Limit
+            ResumeFiles = $resumeFiles
+            ResumeDirs  = $resumeDirs
         }
     }
 }
@@ -3865,9 +4022,10 @@ function Merge-FaultRow {
         [void]$kept.Add($row)
     }
     if ($source) { [void]$kept.Add($Record) }
-    if ($kept.Count -gt 30) {
+    # Every failed file stays marked. The GitHub page still shrinks a long report.
+    if ($kept.Count -gt 200) {
         $tail = New-Object System.Collections.Generic.List[object]
-        for ($i = $kept.Count - 30; $i -lt $kept.Count; $i++) { [void]$tail.Add($kept[$i]) }
+        for ($i = $kept.Count - 200; $i -lt $kept.Count; $i++) { [void]$tail.Add($kept[$i]) }
         return ,$tail.ToArray()
     }
     return ,$kept.ToArray()
@@ -4229,7 +4387,105 @@ function Invoke-DurationSelfTest {
     Assert-Engine ((Get-PresentationCount "0.000,0.000,0.042`n0.042,0.042,0.042`nN/A,0.084,0.042") -eq 2) 'presentation count skips a missing time'
 }
 
+function Trim-FailureLog {
+    param($Rows, $Record, [int]$Limit = 200)
+    $clean = New-Object System.Collections.Generic.List[object]
+    foreach ($row in @($Rows)) {
+        if ($null -eq $row) { continue }
+        if (-not [string](Get-FaultField $row 'source')) { continue }
+        [void]$clean.Add($row)
+    }
+    if ($null -ne $Record -and [string](Get-FaultField $Record 'source')) { [void]$clean.Add($Record) }
+    if ($clean.Count -gt $Limit) {
+        $tail = New-Object System.Collections.Generic.List[object]
+        for ($i = $clean.Count - $Limit; $i -lt $clean.Count; $i++) { [void]$tail.Add($clean[$i]) }
+        return ,$tail.ToArray()
+    }
+    return ,$clean.ToArray()
+}
+
+function Read-ScanDone($Queue) {
+    $done = $null
+    $hits = New-Object System.Collections.Generic.List[string]
+    $line = $null
+    while ($Queue.TryDequeue([ref]$line)) {
+        $msg = $line | ConvertFrom-Json
+        if ($msg.Kind -eq 'hit') { [void]$hits.Add([string]$msg.Path) }
+        elseif ($msg.Kind -eq 'done') { $done = $msg }
+    }
+    return @{ Done = $done; Hits = $hits }
+}
+
+function Test-ContinuousWalk {
+    Assert-Engine ((Get-ContinuousIntervalSeconds '6h') -eq (6 * 3600)) '6 hour wait'
+    Assert-Engine ((Get-ContinuousIntervalSeconds '12h') -eq (12 * 3600)) '12 hour wait'
+    Assert-Engine ((Get-ContinuousIntervalSeconds '24h') -eq (24 * 3600)) '24 hour wait'
+    Assert-Engine ((Get-ContinuousIntervalSeconds '7d') -eq (7 * 24 * 3600)) 'weekly wait'
+    Assert-Engine ((Get-ContinuousIntervalSeconds '30d') -eq (30 * 24 * 3600)) 'monthly wait'
+    Assert-Engine ((Get-ContinuousIntervalSeconds 'nope') -eq (24 * 3600)) 'an unknown wait is one day'
+    Assert-Engine ((Format-WaitRemaining (6 * 3600)) -eq '6h') 'a 6 hour wait reads as 6h'
+    Assert-Engine ((Format-WaitRemaining (30 * 24 * 3600)) -eq '30d') 'a month wait reads as 30d'
+    Assert-Engine ((Format-WaitRemaining (90 * 60)) -eq '1h 30m') 'a wait can show hours and minutes'
+    Assert-Engine ((Format-WaitRemaining 30) -eq '1m') 'the last minute of a wait still reads as 1m'
+    $many = @()
+    for ($n = 0; $n -lt 31; $n++) {
+        $many = Merge-FaultRow -Rows $many -Record @{ source = "C:\Show\$n.mkv"; reason = 'stopped' }
+    }
+    $manyCount = 1
+    if ($many -is [System.Array]) { $manyCount = $many.Count }
+    Assert-Engine ($manyCount -eq 31) 'a run of failures keeps every file marked'
+    $seed = New-Object System.Collections.Generic.List[object]
+    [void]$seed.Add(@{ source = 'C:\a.mkv' })
+    $trimmed = Trim-FailureLog -Rows $seed.ToArray() -Record @{ source = 'C:\b.mkv' } -Limit 2
+    $trimmed = Trim-FailureLog -Rows $trimmed -Record @{ source = 'C:\c.mkv' } -Limit 2
+    Assert-Engine ($trimmed.Count -eq 2 -and ([string](Get-FaultField $trimmed[0] 'source')) -eq 'C:\b.mkv' -and ([string](Get-FaultField $trimmed[1] 'source')) -eq 'C:\c.mkv') 'the failure log drops the oldest record'
+    $root = Join-Path $env:TEMP ('vdh-walk-' + [guid]::NewGuid().ToString('n'))
+    $showA = Join-Path $root 'A'
+    $showB = Join-Path $root 'B'
+    $season = Join-Path $showA 'Season'
+    $hold = Join-Path $season '.vd-originals'
+    New-Item -ItemType Directory -Force -Path $hold | Out-Null
+    New-Item -ItemType Directory -Force -Path $showB | Out-Null
+    foreach ($pair in @(
+        @($showA, 'one.mkv'), @($season, 'two.mkv'), @($hold, 'old.mkv'),
+        @($showB, 'three.mkv'), @($showB, 'skip.mkv'), @($showB, 'note.txt')
+    )) {
+        [IO.File]::WriteAllText((Join-Path $pair[0] $pair[1]), 'x')
+    }
+    $script:ScanProbeOverride = { param($File) [pscustomobject]@{ VideoCodec = 'h264'; Width = 1920; Height = 1080; DurationSec = 3600.0; SizeBytes = 8GB; VideoBitrate = 20000000 } }.GetNewClosure()
+    $script:ScanDecisionOverride = { param($Probe) @{ Decision = 'bloated'; GiBph = 8.0; BudgetGiBph = 2.0; TargetKbps = 3000; EstimateBytes = 1GB; EstimateRough = $false; Reason = 'test' } }.GetNewClosure()
+    try {
+        $queue = New-Object 'System.Collections.Concurrent.ConcurrentQueue[string]'
+        $cancel = @{ Stop = $false }
+        $skip = Join-Path $showB 'skip.mkv'
+        Invoke-ScanFolder -Roots @($showA, $showB) -Blocked @($skip) -Recurse $true -Ffprobe 'ffprobe' -Queue $queue -Cancel $cancel -Limit 1
+        $first = Read-ScanDone $queue
+        Assert-Engine ($first.Hits.Count -eq 1) 'the first batch did not stop at one file'
+        Assert-Engine ($first.Hits[0] -notmatch 'old\.mkv$' -and $first.Hits[0] -notmatch 'skip\.mkv$') 'the first batch listed a held or marked file'
+        $resumeFiles = Copy-ScanStrings $first.Done.ResumeFiles
+        $resumeDirs = Copy-ScanStrings $first.Done.ResumeDirs
+        Assert-Engine (($resumeFiles.Count + $resumeDirs.Count) -gt 0) 'a stopped walk forgot where it was'
+        $queue2 = New-Object 'System.Collections.Concurrent.ConcurrentQueue[string]'
+        Invoke-ScanFolder -ResumeFiles $resumeFiles -ResumeDirs $resumeDirs -Blocked @($skip) -Recurse $true -Ffprobe 'ffprobe' -Queue $queue2 -Cancel $cancel -Limit 0
+        $second = Read-ScanDone $queue2
+        $again = @($second.Hits | Where-Object { $_ -eq $first.Hits[0] })
+        Assert-Engine ($again.Count -eq 0) 'the next batch probed the same file'
+        $names = New-Object System.Collections.Generic.List[string]
+        foreach ($hit in $second.Hits) { [void]$names.Add([IO.Path]::GetFileName([string]$hit)) }
+        Assert-Engine ($names.Contains('two.mkv') -and $names.Contains('three.mkv')) 'the next batch missed a file'
+        Assert-Engine ($names -notcontains 'old.mkv' -and $names -notcontains 'skip.mkv') 'the next batch listed a held or marked file'
+        Assert-Engine ([int]$second.Done.Issues -eq 1) 'a marked file was scanned'
+        Assert-Engine (-not [bool]$second.Done.Limited) 'the second batch did not finish the walk'
+    }
+    finally {
+        $script:ScanProbeOverride = $null
+        $script:ScanDecisionOverride = $null
+        if (Test-Path -LiteralPath $root) { Remove-Item -LiteralPath $root -Recurse -Force -ErrorAction SilentlyContinue }
+    }
+}
+
 function Invoke-EngineSelfTest {
+    Test-ContinuousWalk
     Invoke-RecycleSelfTest
     Invoke-DurationSelfTest
     Invoke-RecycleSidecarSelfTest
